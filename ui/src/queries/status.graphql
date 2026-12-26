@@ -1,0 +1,4 @@
+{
+    relay { ready network height time required first paused reason }
+    headers { height id time confirmations provable }
+}

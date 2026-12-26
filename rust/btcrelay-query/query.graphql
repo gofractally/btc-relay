@@ -1,0 +1,45 @@
+type Query {
+  """
+  The relay's state; null before the relay is set up. The same
+  seven figures the service says, whole, each time one of them
+  changes (`RelayUi::State`).
+  """
+  relay: Relay
+  """
+  The newest blocks of the chain the relay selected, newest
+  first: at most 100. The same three figures the service says
+  of each block as it takes it (`RelayUi::Header`). Empty before
+  the relay is set up.
+  """
+  headers: [Header!]!
+}
+
+"""
+The relay: which Bitcoin network it follows, the newest block of
+the chain it selected, and what a proof needs.
+"""
+type Relay {
+  "The Bitcoin network it follows: `bitcoin`, `signet` or `regtest`."
+  network: String!
+  "The height of the newest block of the chain the relay selected."
+  height: Int!
+  "That block's own time, as its header says it (seconds since 1970)."
+  time: Int!
+  "The confirmations a block needs before a proof in it counts."
+  required: Int!
+  "The trusted block's height: the first a proof may name."
+  first: Int!
+  "The relay is stopped: no header is taken and no proof counts."
+  paused: Boolean!
+  "Why it stopped, in the service's words; empty while it runs."
+  reason: String!
+}
+
+"A block of the chain the relay selected."
+type Header {
+  height: Int!
+  "The block's hash as Bitcoin shows it."
+  id: String!
+  "The block's own time, as its header says it (seconds since 1970)."
+  time: Int!
+}
