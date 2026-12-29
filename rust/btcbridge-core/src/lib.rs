@@ -254,6 +254,55 @@ pub const INPUT_WEIGHT: u64 = 41 * 4 + 256;
 pub fn input_cost(fee_rate: u64) -> u64 {
     (INPUT_WEIGHT * fee_rate).div_ceil(4)
 }
+/// One versioned BIP32 public key. The wire bytes carry the network tag,
+/// metadata, chain code and compressed public key. Only textual interfaces
+/// accept or print the Base58Check representation.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    psio::PsszPack,
+    psio::PsszUnpack,
+    psio::PsszView,
+    psio::ToPsszSchema,
+    psio::Serde,
+)]
+#[psio(definition_will_not_change)]
+pub struct PublicRoot {
+    pub bytes: [u8; 78],
+}
+
+impl From<Xpub> for PublicRoot {
+    fn from(key: Xpub) -> Self {
+        Self {
+            bytes: key.encode(),
+        }
+    }
+}
+impl PublicRoot {
+    pub fn decode(&self) -> Result<Xpub> {
+        Xpub::decode(&self.bytes).map_err(err)
+    }
+}
+impl psio::json::TextForm for PublicRoot {
+    fn from_text(s: &str) -> Option<Self> {
+        // The xpub and tpub versions both have 111 Base58Check digits.
+        if s.len() != 111 {
+            return None;
+        }
+        Xpub::from_str(s).ok().map(Self::from)
+    }
+    fn to_text(&self, out: &mut String) {
+        use std::fmt::Write;
+        if let Ok(key) = self.decode() {
+            write!(out, "{key}").unwrap();
+        }
+    }
+}
+psio::json_text_form!(PublicRoot);
+
 #[derive(
     Clone,
     Debug,
@@ -269,7 +318,7 @@ pub fn input_cost(fee_rate: u64) -> u64 {
 )]
 pub struct Policy {
     pub network: String,
-    pub xpubs: Vec<String>,
+    pub xpubs: [PublicRoot; 3],
     pub fee_rate: u64,
     pub max_fee_rate: u64,
     pub service_fee: u64,
@@ -285,8 +334,7 @@ pub struct Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         let net = network(&self.network)?;
-        if self.xpubs.len() != 3
-            || self.fee_rate == 0
+        if self.fee_rate == 0
             || self.fee_rate > self.max_fee_rate
             || self.max_fee_rate > 1000
             || self.service_fee > 1_000_000
@@ -302,20 +350,19 @@ impl Policy {
         {
             return Err("Unsafe bridge policy limits".into());
         }
-        let mut keys = Vec::new();
-        for s in &self.xpubs {
-            let key = Xpub::from_str(s).map_err(err)?;
-            if key.network != net.into() {
-                return Err("Extended key network mismatch".into());
-            }
-            keys.push(key.public_key.serialize());
+        let roots = self.roots()?;
+        if roots.iter().any(|key| key.network != net.into()) {
+            return Err("Extended key network mismatch".into());
         }
-        keys.sort();
-        keys.dedup();
-        if keys.len() != 3 {
+        let [a, b, c] = roots.map(|key| key.public_key);
+        if a == b || b == c || c == a {
             return Err("Three independent custody public keys are required".into());
         }
         Ok(())
+    }
+    fn roots(&self) -> Result<[Xpub; 3]> {
+        let [a, b, c] = &self.xpubs;
+        Ok([a.decode()?, b.decode()?, c.decode()?])
     }
     /// Every field, including the reporting window, is bound to the revision.
     pub fn id(&self) -> [u8; 32] {
@@ -383,7 +430,11 @@ pub fn least_fee_share(policy: &Policy, script_len: usize) -> u64 {
     budgeted_weight(1, &scripts).div_ceil(4) * policy.fee_rate / requests as u64
 }
 
-pub fn custody_keys(policy: &Policy, branch: u32, index: u32) -> Result<Vec<(usize, PublicKey)>> {
+type CustodyKeys = [(usize, PublicKey); 3];
+pub fn custody_keys(policy: &Policy, branch: u32, index: u32) -> Result<CustodyKeys> {
+    derive_keys(&policy.roots()?, branch, index)
+}
+fn derive_keys(roots: &[Xpub; 3], branch: u32, index: u32) -> Result<CustodyKeys> {
     if branch > 1 || index >= 1 << 31 {
         return Err("Invalid public derivation path".into());
     }
@@ -392,29 +443,28 @@ pub fn custody_keys(policy: &Policy, branch: u32, index: u32) -> Result<Vec<(usi
         ChildNumber::from_normal_idx(index).map_err(err)?,
     ];
     let secp = Secp256k1::verification_only();
-    let mut keys = Vec::new();
-    for (i, s) in policy.xpubs.iter().enumerate() {
-        keys.push((
+    let derive = |i: usize| -> Result<_> {
+        Ok((
             i,
-            Xpub::from_str(s)
-                .map_err(err)?
-                .derive_pub(&secp, &path)
-                .map_err(err)?
-                .public_key,
-        ));
-    }
-    keys.sort_by_key(|(_, k)| k.serialize());
+            roots[i].derive_pub(&secp, &path).map_err(err)?.public_key,
+        ))
+    };
+    let mut keys = [derive(0)?, derive(1)?, derive(2)?];
+    keys.sort_unstable_by_key(|(_, k)| k.serialize());
     if keys.windows(2).any(|w| w[0].1 == w[1].1) {
         return Err("Duplicate derived custody key".into());
     }
     Ok(keys)
 }
 pub fn witness_script(policy: &Policy, branch: u32, index: u32) -> Result<ScriptBuf> {
+    Ok(script_for(custody_keys(policy, branch, index)?))
+}
+fn script_for(keys: CustodyKeys) -> ScriptBuf {
     let mut b = Builder::new().push_int(2);
-    for (_, k) in custody_keys(policy, branch, index)? {
+    for (_, k) in keys {
         b = b.push_key(&bitcoin::PublicKey::new(k));
     }
-    Ok(b.push_int(3).push_opcode(OP_CHECKMULTISIG).into_script())
+    b.push_int(3).push_opcode(OP_CHECKMULTISIG).into_script()
 }
 pub fn custody_script(policy: &Policy, branch: u32, index: u32) -> Result<ScriptBuf> {
     Ok(witness_script(policy, branch, index)?.to_p2wsh())
@@ -889,7 +939,7 @@ pub fn check_plan(policy: &Policy, plan: &Plan) -> Result<()> {
 /// Share the parsed transaction and BIP143 precomputations across every
 /// input for a signing request. The transaction belongs to this plan only.
 pub struct Signing<'a> {
-    policy: &'a Policy,
+    roots: [Xpub; 3],
     plan: &'a Plan,
     cache: SighashCache<Transaction>,
 }
@@ -899,18 +949,23 @@ impl<'a> Signing<'a> {
             return Err("Bitcoin payload exceeds limit".into());
         }
         Ok(Self {
-            policy,
+            roots: policy.roots()?,
             plan,
             cache: SighashCache::new(deserialize(&plan.unsigned).map_err(err)?),
         })
     }
     pub fn digest(&mut self, n: usize) -> Result<Message> {
         let i = self.plan.inputs.get(n).ok_or("Input index")?;
+        let keys = derive_keys(&self.roots, i.branch, i.index)?;
+        self.digest_with(n, keys)
+    }
+    fn digest_with(&mut self, n: usize, keys: CustodyKeys) -> Result<Message> {
+        let i = &self.plan.inputs[n];
         let h = self
             .cache
             .p2wsh_signature_hash(
                 n,
-                &witness_script(self.policy, i.branch, i.index)?,
+                &script_for(keys),
                 Amount::from_sat(i.value),
                 EcdsaSighashType::All,
             )
@@ -924,7 +979,7 @@ pub fn sighash(policy: &Policy, plan: &Plan, n: usize) -> Result<Message> {
 pub fn sign_plan(policy: &Policy, plan: &Plan, key: &Xpriv) -> Result<(u8, Vec<Vec<u8>>)> {
     check_plan(policy, plan)?;
     let secp = Secp256k1::new();
-    let xpub = Xpub::from_priv(&secp, key).to_string();
+    let xpub = PublicRoot::from(Xpub::from_priv(&secp, key));
     let signer = policy
         .xpubs
         .iter()
@@ -949,7 +1004,6 @@ pub fn verify_signatures(policy: &Policy, plan: &Plan, signer: u8, sigs: &[Vec<u
     verify_with(&mut Signing::new(policy, plan)?, signer, sigs)
 }
 fn verify_with(signing: &mut Signing<'_>, signer: u8, sigs: &[Vec<u8>]) -> Result<()> {
-    let policy = signing.policy;
     let plan = signing.plan;
     if signer >= 3 || sigs.len() != plan.inputs.len() {
         return Err("Wrong signer/signature count".into());
@@ -969,12 +1023,13 @@ fn verify_with(signing: &mut Signing<'_>, signer: u8, sigs: &[Vec<u8>]) -> Resul
         if normalized != sig {
             return Err("Noncanonical high-S signature".into());
         }
-        let key = custody_keys(policy, i.branch, i.index)?
+        let keys = derive_keys(&signing.roots, i.branch, i.index)?;
+        let key = keys
             .into_iter()
             .find(|(s, _)| *s == signer as usize)
             .unwrap()
             .1;
-        secp.verify_ecdsa(&signing.digest(n)?, &sig, &key)
+        secp.verify_ecdsa(&signing.digest_with(n, keys)?, &sig, &key)
             .map_err(err)?;
     }
     Ok(())
@@ -999,7 +1054,8 @@ pub fn finalize(
     let mut tx = signing.cache.into_transaction();
     for (n, i) in plan.inputs.iter().enumerate() {
         let mut witness: Vec<&[u8]> = vec![&[]];
-        for (s, _) in custody_keys(policy, i.branch, i.index)? {
+        let keys = derive_keys(&signing.roots, i.branch, i.index)?;
+        for (s, _) in keys {
             if let Some(sigs) = provided.get(&(s as u8)) {
                 witness.push(&sigs[n]);
                 if witness.len() == 3 {
@@ -1007,7 +1063,7 @@ pub fn finalize(
                 }
             }
         }
-        let script = witness_script(policy, i.branch, i.index)?;
+        let script = script_for(keys);
         witness.push(script.as_bytes());
         tx.input[n].witness = Witness::from_slice(&witness);
     }
