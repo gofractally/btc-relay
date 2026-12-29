@@ -29,3 +29,16 @@ psidk verify ../btc-relay-build
 * [App Store listing](appstore/listing.md)
 
 Make changes and run the tests in this repository. A platform release selects a reviewed commit and package digest independently of the latest development branch.
+
+## Check the target network
+
+Before deployment, point `NETWORK_SCHEMAS` at the service schemas from the target chain's packages. Run both checks from this checkout.
+
+```sh
+psidk deps check . --source "$NETWORK_SCHEMAS"
+psidk deps check providers --source "$NETWORK_SCHEMAS"
+```
+
+The [provider lock](providers/dependencies.lock) pins the single external service action the relay calls, `transact.currentBlock`. The preview SDK and Psinet differ in the layout of optional consensus claims. The relay reads only the block timestamp in seconds from the PSSZ header for its freshness checks. HTTP, IPFS and SetCode support deployment and serving the page. The relay does not call their actions.
+
+Install only the main build. A new relay reports no network or headers until its owner selects a Bitcoin network and initializes a trusted checkpoint.

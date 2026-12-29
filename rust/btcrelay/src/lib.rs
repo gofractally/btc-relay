@@ -268,11 +268,18 @@ fn keep(before: &Relay, c: &Relay) {
     }
 }
 fn now() -> u64 {
-    psibase::services::transact::Wrapper::call()
-        .currentBlock()
-        .time
-        .floor::<psibase::psio::time::Seconds>()
-        .ticks() as u64
+    // The preview SDK and Psinet use different claim types in the optional
+    // consensus record. Read only the stable seconds field from Transact.
+    let action = psibase::services::transact::Wrapper::pack_from(get_service()).currentBlock();
+    let header = call_or_abort(
+        action.sender,
+        action.service,
+        action.method,
+        &action.rawData,
+        0,
+    );
+    let time = psio::PsszView::<BlockHeader>::trusted(&header).time();
+    u64::from(u32::from_le_bytes(time.bytes()[..4].try_into().unwrap()))
 }
 pub fn live() -> Relay {
     let c = config();

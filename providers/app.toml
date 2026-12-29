@@ -1,0 +1,7 @@
+account = "btcrelay"
+
+[dependencies]
+"transact" = "the chain's clock: a header from the future is refused, and a stale tip stops the apps that read the relay"
+
+[pages]
+source = "docs"
