@@ -12,5 +12,5 @@ crate-type = ["rlib"]
 bitcoin = "*"
 secp256k1 = "*"
 serde = "*"
-serde_json = "*"
+psio = "*"
 hex = "*"

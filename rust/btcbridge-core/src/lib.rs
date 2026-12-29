@@ -221,12 +221,6 @@ pub fn guard_retirable(frontier: u32, height: u32) -> bool {
         .checked_add(REORG_MARGIN)
         .is_some_and(|limit| limit <= frontier)
 }
-fn default_report_blocks() -> u32 {
-    DEFAULT_REPORT_BLOCKS
-}
-fn is_default_report_blocks(blocks: &u32) -> bool {
-    *blocks == DEFAULT_REPORT_BLOCKS
-}
 /// The smallest payment a batch may carry, whatever the policy: above every standard script's
 /// dust threshold. A policy's `min_withdrawal` (the admission rule for new requests) is at least this.
 pub const MIN_PAYMENT: u64 = 1000;
@@ -237,8 +231,10 @@ pub const INPUT_WEIGHT: u64 = 41 * 4 + 256;
 pub fn input_cost(fee_rate: u64) -> u64 {
     (INPUT_WEIGHT * fee_rate).div_ceil(4)
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
+    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+)]
 pub struct Policy {
     pub network: String,
     pub xpubs: Vec<String>,
@@ -251,13 +247,7 @@ pub struct Policy {
     pub batch_seconds: u32,
     pub batch_size: u32,
     pub max_inputs: u32,
-    /// The reporting window in Bitcoin blocks. A policy stored before this existed reads as the
-    /// default, and the default is not written: the stored JSON, and so the policy id that
-    /// batches carry, are byte for byte what they were.
-    #[serde(
-        default = "default_report_blocks",
-        skip_serializing_if = "is_default_report_blocks"
-    )]
+    /// The reporting window in Bitcoin blocks, included in the binary policy ID.
     pub report_blocks: u32,
 }
 impl Policy {
@@ -295,8 +285,9 @@ impl Policy {
         }
         Ok(())
     }
-    pub fn id(&self) -> String {
-        sha256::Hash::hash(&serde_json::to_vec(self).unwrap()).to_string()
+    /// Every field, including the reporting window, is bound to the revision.
+    pub fn id(&self) -> [u8; 32] {
+        sha256::Hash::hash(&psio::to_pssz(self)).to_byte_array()
     }
 }
 
@@ -456,8 +447,10 @@ pub fn prove_transaction(
     Ok(tx)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
+    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+)]
 pub struct Input {
     pub txid: String,
     pub vout: u32,
@@ -471,18 +464,22 @@ impl Input {
         format!("{}:{:08x}", self.txid, self.vout)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
+    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+)]
 pub struct Payment {
     pub id: u64,
     pub script: String,
     pub amount: u64,
     pub max_fee: u64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
+    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+)]
 pub struct Plan {
-    pub policy_id: String,
+    pub policy_id: [u8; 32],
     pub batch: u32,
     pub inputs: Vec<Input>,
     pub payments: Vec<Payment>,
