@@ -4,8 +4,12 @@ pub use hex;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+mod ids;
+pub use ids::{Hash32, OutputId, PaymentId, ScriptBytes};
 pub mod signet;
-pub use signet::{signet_sighash, signet_txs, verify_signet_block, SignetParams, SignetTxs};
+pub use signet::{
+    signet_sighash, signet_txs, verify_signet_block, verify_signet_bytes, SignetParams, SignetTxs,
+};
 
 use bitcoin::{
     absolute,
@@ -85,16 +89,19 @@ pub fn context_start(net: &str, checkpoint_height: u32) -> Result<u32> {
     })
 }
 pub fn header(s: &str) -> Result<Header> {
-    decode(s, 80)
+    let mut bytes = [0; 80];
+    hex::decode_to_slice(s, &mut bytes).map_err(err)?;
+    header_bytes(&bytes)
+}
+pub fn header_bytes(bytes: &[u8; 80]) -> Result<Header> {
+    deserialize(bytes).map_err(err)
 }
 pub fn hash(s: &str) -> Result<BlockHash> {
     s.parse().map_err(err)
 }
 pub fn work(s: &str) -> Result<Work> {
-    let bytes: [u8; 32] = hex::decode(s)
-        .map_err(err)?
-        .try_into()
-        .map_err(|_| "Invalid chainwork")?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(s, &mut bytes).map_err(|_| "Invalid chainwork")?;
     Ok(Work::from_be_bytes(bytes))
 }
 pub fn work_hex(w: Work) -> String {
@@ -151,7 +158,20 @@ pub fn validate_next_header(
     now: u64,
 ) -> Result<Header> {
     let h = header(raw)?;
-    check_pow(&h, net)?;
+    validate_parsed_header(&h, height, parent, times, epoch_start, net, now)?;
+    Ok(h)
+}
+/// Validate the same header that supplied the relay's parent lookup.
+pub fn validate_parsed_header(
+    h: &Header,
+    height: u32,
+    parent: &Header,
+    times: &[u32],
+    epoch_start: u32,
+    net: &str,
+    now: u64,
+) -> Result<()> {
+    check_pow(h, net)?;
     let network = network(net)?;
     // Signet and regtest bury the block-version rules from their first block.
     let minimum_version = if network != Network::Bitcoin {
@@ -171,10 +191,13 @@ pub fn validate_next_header(
     if h.prev_blockhash != parent.block_hash() {
         return Err("Header parent mismatch".into());
     }
-    if times.len() != 11.min(height as usize) {
+    if times.is_empty() || times.len() != 11.min(height as usize) {
         return Err("Missing median-time context".into());
     }
-    let mut times = times.to_vec();
+    let previous_times = times;
+    let mut window = [0; 11];
+    let times = &mut window[..times.len()];
+    times.copy_from_slice(previous_times);
     times.sort_unstable();
     if h.time <= times[times.len() / 2] || h.time as u64 > now.saturating_add(7200) {
         return Err("Invalid header timestamp".into());
@@ -189,7 +212,7 @@ pub fn validate_next_header(
     if h.bits != expected {
         return Err("Incorrect difficulty transition".into());
     }
-    Ok(h)
+    Ok(())
 }
 
 /// The reporting window, in Bitcoin blocks. A deposit in block `h` must be reported before the
@@ -232,8 +255,17 @@ pub fn input_cost(fee_rate: u64) -> u64 {
     (INPUT_WEIGHT * fee_rate).div_ceil(4)
 }
 #[derive(
-    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
-    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    psio::PsszPack,
+    psio::PsszUnpack,
+    psio::PsszView,
+    psio::ToPsszSchema,
+    psio::JsonText,
 )]
 pub struct Policy {
     pub network: String,
@@ -416,20 +448,41 @@ pub fn prove_transaction(
     raw: &str,
     block: &Header,
     siblings: &[String],
-    mut position: u32,
+    position: u32,
 ) -> Result<Transaction> {
-    let tx: Transaction = decode(raw, 400_000)?;
+    if raw.len() > 800_000 || siblings.len() > 32 {
+        return Err("Bitcoin payload exceeds limit".into());
+    }
+    let branch = siblings
+        .iter()
+        .map(|s| Txid::from_str(s).map(|t| t.to_byte_array()).map_err(err))
+        .collect::<Result<Vec<_>>>()?;
+    prove_bytes(&hex::decode(raw).map_err(err)?, block, &branch, position).map(|(tx, _)| tx)
+}
+
+/// Consensus actions take Bitcoin wire bytes. Hashes here use Bitcoin's
+/// internal byte order. Return the already-computed transaction ID too.
+pub fn prove_bytes(
+    raw: &[u8],
+    block: &Header,
+    siblings: &[[u8; 32]],
+    mut position: u32,
+) -> Result<(Transaction, Txid)> {
+    if raw.len() > 400_000 || siblings.len() > 32 {
+        return Err("Bitcoin payload exceeds limit".into());
+    }
+    let tx: Transaction = deserialize(raw).map_err(err)?;
     if tx.input.is_empty() || tx.output.is_empty() || tx.is_coinbase() {
         return Err("Coinbase/empty deposits unsupported".into());
     }
     let stripped = tx.base_size();
     // Bitcoin's tree has no domain separation. A 64-byte leaf can be confused with an internal node.
-    if stripped == 64 || siblings.len() > 32 {
+    if stripped == 64 {
         return Err("Ambiguous or oversized Merkle proof".into());
     }
-    let mut node = tx.compute_txid().to_byte_array();
-    for sibling in siblings {
-        let other = Txid::from_str(sibling).map_err(err)?.to_byte_array();
+    let txid = tx.compute_txid();
+    let mut node = txid.to_byte_array();
+    for &other in siblings {
         let mut pair = [0u8; 64];
         let (left, right) = if position & 1 == 0 {
             (node, other)
@@ -444,15 +497,24 @@ pub fn prove_transaction(
     if position != 0 || node != block.merkle_root.to_byte_array() {
         return Err("Merkle proof does not match header".into());
     }
-    Ok(tx)
+    Ok((tx, txid))
 }
 
 #[derive(
-    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
-    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    psio::PsszPack,
+    psio::PsszUnpack,
+    psio::PsszView,
+    psio::ToPsszSchema,
+    psio::JsonText,
 )]
 pub struct Input {
-    pub txid: String,
+    pub txid: Hash32,
     pub vout: u32,
     pub value: u64,
     pub branch: u32,
@@ -460,23 +522,44 @@ pub struct Input {
     pub height: u32,
 }
 impl Input {
-    pub fn id(&self) -> String {
-        format!("{}:{:08x}", self.txid, self.vout)
+    pub fn id(&self) -> OutputId {
+        OutputId {
+            txid: self.txid,
+            vout: self.vout,
+        }
     }
 }
 #[derive(
-    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
-    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    psio::PsszPack,
+    psio::PsszUnpack,
+    psio::PsszView,
+    psio::ToPsszSchema,
+    psio::JsonText,
 )]
 pub struct Payment {
     pub id: u64,
-    pub script: String,
+    pub script: ScriptBytes,
     pub amount: u64,
     pub max_fee: u64,
 }
 #[derive(
-    Clone, Debug, Serialize, Deserialize, PartialEq, Eq,
-    psio::PsszPack, psio::PsszUnpack, psio::PsszView, psio::ToPsszSchema, psio::JsonText,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    psio::PsszPack,
+    psio::PsszUnpack,
+    psio::PsszView,
+    psio::ToPsszSchema,
+    psio::JsonText,
 )]
 pub struct Plan {
     pub policy_id: [u8; 32],
@@ -486,8 +569,8 @@ pub struct Plan {
     pub fees: Vec<u64>,
     pub fee: u64,
     pub change: u64,
-    pub unsigned: String,
-    pub txid: String,
+    pub unsigned: Vec<u8>,
+    pub txid: Hash32,
 }
 fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b).ok_or("Satoshi arithmetic overflow".into())
@@ -537,7 +620,7 @@ fn build_plan_inner(
         if p.amount < MIN_PAYMENT || p.amount > bitcoin::Amount::MAX_MONEY.to_sat() {
             return Err("Withdrawal amount limit".into());
         }
-        let script = ScriptBuf::from_bytes(hex::decode(&p.script).map_err(err)?);
+        let script = ScriptBuf::from_bytes(p.script.program.clone());
         if !(script.is_p2pkh()
             || script.is_p2sh()
             || script.is_p2wpkh()
@@ -552,66 +635,58 @@ fn build_plan_inner(
             script_pubkey: script,
         });
     }
-    let mut candidates = candidates.to_vec();
-    candidates.sort_by(|a, b| (a.height, &a.txid, a.vout).cmp(&(b.height, &b.txid, b.vout)));
+    let mut ordered = Vec::with_capacity(candidates.len());
     let mut seen = std::collections::BTreeSet::new();
-    for i in &candidates {
+    for i in candidates {
         if i.value == 0 || i.value > Amount::MAX_MONEY.to_sat() || !seen.insert(i.id()) {
             return Err("Invalid/duplicate custody input".into());
         }
-        Txid::from_str(&i.txid).map_err(err)?;
         if i.branch > 1 || i.index >= 1 << 31 {
             return Err("Invalid custody input derivation".into());
         }
+        ordered.push(i);
     }
-    let change_script = custody_script(policy, 1, batch)?;
-    let mut inputs = Vec::new();
+    ordered.sort_unstable_by_key(|i| (i.height, i.txid, i.vout));
+    let lengths = output
+        .iter()
+        .map(|out| out.script_pubkey.len())
+        .collect::<Vec<_>>();
+    // With at most 64 inputs, 33 outputs and standard scripts, every length
+    // prefix is one byte. The exact worst-case vsize needs no trial transactions.
     let mut value = 0;
-    for input in candidates.into_iter().take(policy.max_inputs as usize) {
+    for (n, input) in ordered.iter().take(policy.max_inputs as usize).enumerate() {
         value = add(value, input.value)?;
-        inputs.push(input);
-        let mut tx = Transaction {
-            version: Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: inputs
-                .iter()
-                .map(|i| {
-                    Ok(TxIn {
-                        previous_output: OutPoint {
-                            txid: i.txid.parse().map_err(err)?,
-                            vout: i.vout,
-                        },
-                        script_sig: ScriptBuf::new(),
-                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                        witness: Witness::new(),
-                    })
-                })
-                .collect::<Result<_>>()?,
-            output: output.clone(),
-        };
-        // Always require an economical change output. Never silently donate dust to miners.
-        tx.output.push(TxOut {
-            value: Amount::ZERO,
-            script_pubkey: change_script.clone(),
-        });
-        for (n, i) in inputs.iter().enumerate() {
-            // Every registered input uses the same 105-byte sorted 2-of-3 compressed-key script.
-            // Its contents affect the sighash, but only its size affects this conservative fee quote.
-            let _ = i;
-            tx.input[n].witness =
-                Witness::from_slice(&[vec![], vec![0; 73], vec![0; 73], vec![0; 105]]);
-        }
-        let fee = (tx.vsize() as u64)
+        let fee = budgeted_weight((n + 1) as u64, &lengths)
+            .div_ceil(4)
             .checked_mul(policy.fee_rate)
             .ok_or("Fee overflow")?;
         if value < add(add(total, fee)?, policy.dust)? {
             continue;
         }
         let change = value - total - fee;
-        tx.output.last_mut().unwrap().value = Amount::from_sat(change);
-        for input in &mut tx.input {
-            input.witness = Witness::new();
-        }
+        output.push(TxOut {
+            value: Amount::from_sat(change),
+            script_pubkey: custody_script(policy, 1, batch)?,
+        });
+        let chosen = &ordered[..=n];
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: chosen
+                .iter()
+                .map(|i| TxIn {
+                    previous_output: OutPoint {
+                        txid: i.txid.as_id(),
+                        vout: i.vout,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output,
+        };
+        let inputs = chosen.iter().map(|i| (*i).clone()).collect();
         let count = payments.len() as u64;
         let fees: Vec<_> = (0..count)
             .map(|i| fee / count + u64::from(i < fee % count))
@@ -627,8 +702,8 @@ fn build_plan_inner(
             fees,
             fee,
             change,
-            txid: tx.compute_txid().to_string(),
-            unsigned: hex::encode(serialize(&tx)),
+            txid: Hash32::from_id(tx.compute_txid()),
+            unsigned: serialize(&tx),
         });
     }
     Err(INSUFFICIENT.into())
@@ -673,13 +748,13 @@ impl std::fmt::Display for Refusal {
 pub fn admit_withdrawal(
     policy: &Policy,
     candidates: &[Input],
-    script: &str,
+    script: &ScriptBytes,
     amount: u64,
     max_fee: u64,
 ) -> Result<std::result::Result<(), Refusal>> {
     let request = |amount| Payment {
         id: 0,
-        script: script.to_string(),
+        script: script.clone(),
         amount,
         max_fee,
     };
@@ -689,8 +764,8 @@ pub fn admit_withdrawal(
         Err(e) if e == INSUFFICIENT => {
             // The largest amount some number of the oldest outputs can pay: their value less the
             // budgeted fee and the change the bridge keeps. The planner confirms it.
-            let script_len = hex::decode(script).map_err(err)?.len();
-            let mut ordered = candidates.to_vec();
+            let script_len = script.program.len();
+            let mut ordered = candidates.iter().collect::<Vec<_>>();
             ordered.sort_by(|a, b| (a.height, &a.txid, a.vout).cmp(&(b.height, &b.txid, b.vout)));
             let (mut value, mut most) = (0u64, 0u64);
             for (n, input) in ordered.iter().take(policy.max_inputs as usize).enumerate() {
@@ -796,7 +871,7 @@ pub fn choose_batch(
             .map(|(r, _)| r.id)
             .collect();
         if over.is_empty() {
-            choice.plan = Some(build_plan(policy, batch, candidates, &queue)?);
+            choice.plan = Some(quote); // Every fee cap was checked immediately above.
             break;
         }
         queue.retain(|r| !over.contains(&r.id));
@@ -811,20 +886,42 @@ pub fn check_plan(policy: &Policy, plan: &Plan) -> Result<()> {
     }
     Ok(())
 }
-pub fn sighash(policy: &Policy, plan: &Plan, n: usize) -> Result<Message> {
-    let tx: Transaction = decode(&plan.unsigned, 100_000)?;
-    let i = plan.inputs.get(n).ok_or("Input index")?;
-    let h = SighashCache::new(&tx)
-        .p2wsh_signature_hash(
-            n,
-            &witness_script(policy, i.branch, i.index)?,
-            Amount::from_sat(i.value),
-            EcdsaSighashType::All,
-        )
-        .map_err(err)?;
-    Ok(Message::from_digest(h.to_byte_array()))
+/// Share the parsed transaction and BIP143 precomputations across every
+/// input for a signing request. The transaction belongs to this plan only.
+pub struct Signing<'a> {
+    policy: &'a Policy,
+    plan: &'a Plan,
+    cache: SighashCache<Transaction>,
 }
-pub fn sign_plan(policy: &Policy, plan: &Plan, key: &Xpriv) -> Result<(u8, Vec<String>)> {
+impl<'a> Signing<'a> {
+    pub fn new(policy: &'a Policy, plan: &'a Plan) -> Result<Self> {
+        if plan.unsigned.len() > 100_000 {
+            return Err("Bitcoin payload exceeds limit".into());
+        }
+        Ok(Self {
+            policy,
+            plan,
+            cache: SighashCache::new(deserialize(&plan.unsigned).map_err(err)?),
+        })
+    }
+    pub fn digest(&mut self, n: usize) -> Result<Message> {
+        let i = self.plan.inputs.get(n).ok_or("Input index")?;
+        let h = self
+            .cache
+            .p2wsh_signature_hash(
+                n,
+                &witness_script(self.policy, i.branch, i.index)?,
+                Amount::from_sat(i.value),
+                EcdsaSighashType::All,
+            )
+            .map_err(err)?;
+        Ok(Message::from_digest(h.to_byte_array()))
+    }
+}
+pub fn sighash(policy: &Policy, plan: &Plan, n: usize) -> Result<Message> {
+    Signing::new(policy, plan)?.digest(n)
+}
+pub fn sign_plan(policy: &Policy, plan: &Plan, key: &Xpriv) -> Result<(u8, Vec<Vec<u8>>)> {
     check_plan(policy, plan)?;
     let secp = Secp256k1::new();
     let xpub = Xpub::from_priv(&secp, key).to_string();
@@ -833,6 +930,7 @@ pub fn sign_plan(policy: &Policy, plan: &Plan, key: &Xpriv) -> Result<(u8, Vec<S
         .iter()
         .position(|s| *s == xpub)
         .ok_or("Signer key does not match custody policy")?;
+    let mut signing = Signing::new(policy, plan)?;
     let mut sigs = Vec::new();
     for (n, i) in plan.inputs.iter().enumerate() {
         let path = [
@@ -840,20 +938,25 @@ pub fn sign_plan(policy: &Policy, plan: &Plan, key: &Xpriv) -> Result<(u8, Vec<S
             ChildNumber::from_normal_idx(i.index).map_err(err)?,
         ];
         let child = key.derive_priv(&secp, &path).map_err(err)?;
-        let sig = secp.sign_ecdsa(&sighash(policy, plan, n)?, &child.private_key);
+        let sig = secp.sign_ecdsa(&signing.digest(n)?, &child.private_key);
         let mut bytes = sig.serialize_der().to_vec();
         bytes.push(EcdsaSighashType::All as u8);
-        sigs.push(hex::encode(bytes));
+        sigs.push(bytes);
     }
     Ok((signer as u8, sigs))
 }
-pub fn verify_signatures(policy: &Policy, plan: &Plan, signer: u8, sigs: &[String]) -> Result<()> {
+pub fn verify_signatures(policy: &Policy, plan: &Plan, signer: u8, sigs: &[Vec<u8>]) -> Result<()> {
+    verify_with(&mut Signing::new(policy, plan)?, signer, sigs)
+}
+fn verify_with(signing: &mut Signing<'_>, signer: u8, sigs: &[Vec<u8>]) -> Result<()> {
+    let policy = signing.policy;
+    let plan = signing.plan;
     if signer >= 3 || sigs.len() != plan.inputs.len() {
         return Err("Wrong signer/signature count".into());
     }
     let secp = Secp256k1::verification_only();
     for (n, i) in plan.inputs.iter().enumerate() {
-        let bytes = hex::decode(&sigs[n]).map_err(err)?;
+        let bytes = &sigs[n];
         if bytes.len() < 9
             || bytes.len() > 73
             || *bytes.last().unwrap() != EcdsaSighashType::All as u8
@@ -871,16 +974,21 @@ pub fn verify_signatures(policy: &Policy, plan: &Plan, signer: u8, sigs: &[Strin
             .find(|(s, _)| *s == signer as usize)
             .unwrap()
             .1;
-        secp.verify_ecdsa(&sighash(policy, plan, n)?, &sig, &key)
+        secp.verify_ecdsa(&signing.digest(n)?, &sig, &key)
             .map_err(err)?;
     }
     Ok(())
 }
-pub fn finalize(policy: &Policy, plan: &Plan, signatures: &[(u8, Vec<String>)]) -> Result<String> {
+pub fn finalize(
+    policy: &Policy,
+    plan: &Plan,
+    signatures: &[(u8, Vec<Vec<u8>>)],
+) -> Result<Vec<u8>> {
     check_plan(policy, plan)?;
+    let mut signing = Signing::new(policy, plan)?;
     let mut provided = std::collections::BTreeMap::new();
     for (signer, sigs) in signatures {
-        verify_signatures(policy, plan, *signer, sigs)?;
+        verify_with(&mut signing, *signer, sigs)?;
         if provided.insert(*signer, sigs).is_some() {
             return Err("Duplicate signer".into());
         }
@@ -888,21 +996,22 @@ pub fn finalize(policy: &Policy, plan: &Plan, signatures: &[(u8, Vec<String>)]) 
     if provided.len() < 2 {
         return Err("Two independent signatures required".into());
     }
-    let mut tx: Transaction = decode(&plan.unsigned, 100_000)?;
+    let mut tx = signing.cache.into_transaction();
     for (n, i) in plan.inputs.iter().enumerate() {
-        let mut witness = vec![vec![]];
+        let mut witness: Vec<&[u8]> = vec![&[]];
         for (s, _) in custody_keys(policy, i.branch, i.index)? {
             if let Some(sigs) = provided.get(&(s as u8)) {
-                witness.push(hex::decode(&sigs[n]).map_err(err)?);
+                witness.push(&sigs[n]);
                 if witness.len() == 3 {
                     break;
                 }
             }
         }
-        witness.push(witness_script(policy, i.branch, i.index)?.into_bytes());
+        let script = witness_script(policy, i.branch, i.index)?;
+        witness.push(script.as_bytes());
         tx.input[n].witness = Witness::from_slice(&witness);
     }
-    Ok(hex::encode(serialize(&tx)))
+    Ok(serialize(&tx))
 }
 
 /// Split only existing backing; all arithmetic is integer satoshis, rounded down.

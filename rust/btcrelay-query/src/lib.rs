@@ -46,6 +46,14 @@ mod service {
         pub reason: String,
     }
 
+    /// Exactly 32 bytes in Bitcoin wire order. The page formats the hash.
+    #[derive(
+        Clone, Debug, psio::PsszPack, psio::PsszUnpack, psio::ToPsszSchema, psio::JsonText,
+    )]
+    #[psio(transparent)]
+    pub struct BlockId(pub [u8; 32]);
+    psio::graphql_scalar!(BlockId);
+
     /// A block of the chain the relay selected.
     #[derive(
         Clone,
@@ -58,8 +66,8 @@ mod service {
     )]
     pub struct Header {
         pub height: u32,
-        /// The block's hash as Bitcoin shows it.
-        pub id: String,
+        /// The block hash, in Bitcoin wire order.
+        pub id: BlockId,
         /// The block's own time, as its header says it (seconds since 1970).
         pub time: u32,
     }
@@ -96,7 +104,7 @@ mod service {
                 .into_iter()
                 .map(|h| Header {
                     height: h.height,
-                    id: h.id,
+                    id: BlockId(h.id),
                     time: h.time,
                 })
                 .collect()
@@ -106,7 +114,6 @@ mod service {
     #[action]
     #[allow(non_snake_case)]
     fn serveSys(request: HttpRequest) -> Option<HttpReply> {
-        serve_pql(&request, &Query)
-            .or_else(|| psibase::serve_site(&request, "site"))
+        serve_pql(&request, &Query).or_else(|| psibase::serve_site(&request, "site"))
     }
 }

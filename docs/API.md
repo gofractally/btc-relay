@@ -7,6 +7,12 @@ The authoritative interface is the schema embedded in the compiled service. The 
 | @btcrelay | [btcrelay.rs](btcrelay.rs) | `btcrelay.json` and `btcrelay.docs.json` |
 | @btcrelay+1 | [btcrelay-rpc.rs](btcrelay-rpc.rs) | `btcrelay-rpc.json` and `btcrelay-rpc.docs.json` |
 
+## Bitcoin wire values
+
+Use the 80 bytes of each Bitcoin wire header directly. Hashes in actions, stored rows, UI events and the service query are 32-byte values in Bitcoin wire order. A Bitcoin block explorer displays those bytes reversed as hexadecimal. The client plugin formats that display value only for its live page API. Cumulative chainwork is a 32-byte big-endian integer. A Signet submission supplies the original coinbase transaction bytes and a list of 32-byte Merkle siblings in wire order.
+
+These layouts require fresh relay state or an explicit state conversion. Update the bridge and every header producer with the service. The old text layout cannot be used with these actions or tables.
+
 ## Queries
 
 * [btcrelay-query](../rust/btcrelay-query/query.graphql)

@@ -20,7 +20,13 @@ use std::str::FromStr;
 /// BIP 325: "4 bytes - Signet header (0xecc7daa2)".
 pub const SIGNET_HEADER: [u8; 4] = [0xec, 0xc7, 0xda, 0xa2];
 /// Bitcoin Core `src/kernel/signet.h`, `SIGNET_DEFAULT_CHALLENGE`: `1 <key> <key> 2 OP_CHECKMULTISIG`.
-pub const DEFAULT_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+pub const DEFAULT_SIGNET_CHALLENGE: [u8; 71] = [
+    0x51, 0x21, 0x03, 0xad, 0x5e, 0x0e, 0xda, 0xd1, 0x8c, 0xb1, 0xf0, 0xfc, 0x0d, 0x28, 0xa3, 0xd4,
+    0xf1, 0xf3, 0xe4, 0x45, 0x64, 0x03, 0x37, 0x48, 0x9a, 0xbb, 0x10, 0x40, 0x4f, 0x2d, 0x1e, 0x08,
+    0x6b, 0xe4, 0x30, 0x21, 0x03, 0x59, 0xef, 0x50, 0x21, 0x96, 0x4f, 0xe2, 0x2d, 0x6f, 0x8e, 0x05,
+    0xb2, 0x46, 0x3c, 0x95, 0x40, 0xce, 0x96, 0x88, 0x3f, 0xe3, 0xb2, 0x78, 0x76, 0x0f, 0x04, 0x8f,
+    0x51, 0x89, 0xf2, 0xe6, 0xc4, 0x52, 0xae,
+];
 /// The same bounds as a deposit proof.
 pub const MAX_COINBASE_BYTES: usize = 400_000;
 pub const MAX_BRANCH: usize = 32;
@@ -49,14 +55,17 @@ pub struct SignetParams {
 impl SignetParams {
     /// The default (global) signet.
     pub fn default_signet() -> Self {
-        Self::from_challenge(DEFAULT_SIGNET_CHALLENGE).expect("default signet challenge")
+        Self::from_script(DEFAULT_SIGNET_CHALLENGE.to_vec()).expect("default signet challenge")
     }
     pub fn from_challenge(challenge_hex: &str) -> Result<Self> {
         const UNSUPPORTED: &str = "Unsupported signet challenge: only bare m-of-n multisig";
         if challenge_hex.len() > 2 * 1024 {
             return Err(UNSUPPORTED.into());
         }
-        let script = hex::decode(challenge_hex).map_err(err)?;
+        Self::from_script(hex::decode(challenge_hex).map_err(err)?)
+    }
+    fn from_script(script: Vec<u8>) -> Result<Self> {
+        const UNSUPPORTED: &str = "Unsupported signet challenge: only bare m-of-n multisig";
         let mut at = 0;
         let mut ops = Vec::new();
         while at < script.len() {
@@ -140,7 +149,7 @@ fn push(script: &mut Vec<u8>, data: &[u8]) {
 ///
 /// As in Core the script is rebuilt operation by operation (every push re-encoded in its shortest
 /// form) and rebuilding stops at a malformed operation. `None` when there is no signet push.
-pub fn split_commitment(commitment: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub fn split_commitment(commitment: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut replacement = Vec::with_capacity(commitment.len());
     let mut solution = None;
     let mut at = 0;
@@ -149,7 +158,7 @@ pub fn split_commitment(commitment: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             replacement.push(op);
         } else if solution.is_none() && data.len() > 4 && data[..4] == SIGNET_HEADER {
             // A push counts only if it has the header and some data.
-            solution = Some(data[4..].to_vec());
+            solution = Some(&data[4..]);
             push(&mut replacement, &SIGNET_HEADER);
         } else {
             push(&mut replacement, data);
@@ -200,17 +209,26 @@ pub fn signet_txs(
     if branch.len() > MAX_BRANCH {
         return Err("Oversized coinbase Merkle branch".into());
     }
-    let mut coinbase: Transaction = decode(coinbase_hex, MAX_COINBASE_BYTES)?;
-    // Bitcoin's tree has no domain separation: a 64-byte "transaction" may be an internal node.
-    if !coinbase.is_coinbase() || coinbase.base_size() == 64 {
-        return Err("Signet proof needs the block's coinbase transaction".into());
-    }
+    let coinbase: Transaction = decode(coinbase_hex, MAX_COINBASE_BYTES)?;
     let mut siblings = Vec::with_capacity(branch.len());
     for sibling in branch {
         siblings.push(Txid::from_str(sibling).map_err(err)?.to_byte_array());
     }
+    signet_transactions(header, coinbase, &siblings, params)
+}
+
+fn signet_transactions(
+    header: &Header,
+    mut coinbase: Transaction,
+    siblings: &[[u8; 32]],
+    params: &SignetParams,
+) -> Result<SignetTxs> {
+    // Bitcoin's tree has no domain separation: a 64-byte "transaction" may be an internal node.
+    if !coinbase.is_coinbase() || coinbase.base_size() == 64 {
+        return Err("Signet proof needs the block's coinbase transaction".into());
+    }
     // The transaction ID leaves out witness data, so this is the leaf whichever form was supplied.
-    if fold(coinbase.compute_txid(), &siblings) != header.merkle_root.to_byte_array() {
+    if fold(coinbase.compute_txid(), siblings) != header.merkle_root.to_byte_array() {
         return Err("Coinbase proof does not match header".into());
     }
     let index = commitment_index(&coinbase).ok_or("Signet block has no witness commitment")?;
@@ -219,13 +237,13 @@ pub fn signet_txs(
     // "The scriptSig is serialized by first encoding its length as CompactSize. The scriptWitness
     // stack is serialized as described in BIP 141." Nothing may follow.
     let (script_sig, used): (ScriptBuf, usize) =
-        deserialize_partial(&solution).map_err(|_| "Malformed signet solution")?;
+        deserialize_partial(solution).map_err(|_| "Malformed signet solution")?;
     let witness: Witness =
         deserialize(&solution[used..]).map_err(|_| "Malformed signet solution")?;
 
     // Same branch, modified leaf: no sibling on the path of leaf 0 depends on the coinbase.
     coinbase.output[index].script_pubkey = ScriptBuf::from_bytes(replacement);
-    let signet_merkle_root = fold(coinbase.compute_txid(), &siblings);
+    let signet_merkle_root = fold(coinbase.compute_txid(), siblings);
 
     // "block_data is the serialization of the block's nVersion, hashPrevBlock, signet_merkle_root,
     // and nTime."; "vin[0].scriptSig = OP_0 PUSH72[ block_data ]".
@@ -313,8 +331,28 @@ pub fn verify_signet_block(
     branch: &[String],
     params: &SignetParams,
 ) -> Result<()> {
+    verify_signet_transactions(signet_txs(header, coinbase_hex, branch, params)?, params)
+}
+
+/// The relay carries raw Bitcoin bytes and sibling hashes in their internal order.
+pub fn verify_signet_bytes(
+    header: &Header,
+    raw: &[u8],
+    siblings: &[[u8; 32]],
+    params: &SignetParams,
+) -> Result<()> {
+    if siblings.len() > MAX_BRANCH {
+        return Err("Oversized coinbase Merkle branch".into());
+    }
+    if raw.len() > MAX_COINBASE_BYTES {
+        return Err("Bitcoin payload exceeds limit".into());
+    }
+    let txs = signet_transactions(header, deserialize(raw).map_err(err)?, siblings, params)?;
+    verify_signet_transactions(txs, params)
+}
+
+fn verify_signet_transactions(txs: SignetTxs, params: &SignetParams) -> Result<()> {
     const REFUSED: &str = "Signet solution is not OP_0 and the required multisig signatures";
-    let txs = signet_txs(header, coinbase_hex, branch, params)?;
     let input = &txs.to_sign.input[0];
     // A bare script may not be spent with witness data.
     if !input.witness.is_empty() {

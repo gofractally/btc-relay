@@ -1,6 +1,7 @@
 //! Permissionless, checkpoint-anchored Bitcoin header relay. Mainnet, signet and regtest have disjoint rules.
 //! A signet header is accepted only with its coinbase transaction and Merkle branch, from which the
 //! block signature (BIP 325) is verified in addition to proof of work.
+use btc::bitcoin::{hashes::Hash, pow::Work};
 use btcbridge_core as btc;
 use psibase::*;
 
@@ -15,9 +16,6 @@ pub mod ui {
     pub const MAX_NETWORK: usize = 16;
     /// The most bytes of the sentence that says why the relay stopped.
     pub const MAX_REASON: usize = 160;
-    /// The bytes of a block's hash as text.
-    pub const MAX_ID: usize = 64;
-
     #[psibase::ui_events]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum RelayUi {
@@ -47,13 +45,13 @@ pub mod ui {
         /// header was taken onto the chain with the most work, or a fork
         /// with more work put another block at a height that had one. To
         /// everybody, one for each block, before the transaction's
-        /// `State`. `id`: the block's hash as Bitcoin shows it. `time`:
+        /// `State`. `id`: the block hash in Bitcoin wire order. `time`:
         /// the block's own (seconds since 1970). (The blocks `init` is
         /// given are not said one by one: they are read.)
         #[bit(1)]
         Header {
             height: u32,
-            id: BoundedString<MAX_ID>,
+            id: [u8; 32],
             time: u32,
         },
     }
@@ -102,8 +100,8 @@ pub const MAX_SHOWN_HEADERS: u32 = 100;
 )]
 pub struct ShownHeader {
     pub height: u32,
-    /// The block's hash as Bitcoin shows it.
-    pub id: String,
+    /// The block hash in Bitcoin wire order.
+    pub id: [u8; 32],
     /// The block's own time (seconds since 1970).
     pub time: u32,
 }
@@ -124,9 +122,9 @@ pub mod tables {
     )]
     pub struct Relay {
         pub network: String,
-        pub checkpoint: String,
+        pub checkpoint: [u8; 32],
         pub checkpoint_height: u32,
-        pub tip: String,
+        pub tip: [u8; 32],
         pub height: u32,
         pub required: u32,
         pub protected_height: u32,
@@ -150,11 +148,12 @@ pub mod tables {
     )]
     pub struct HeaderRow {
         #[primary_key]
-        pub id: String,
-        pub parent: String,
+        pub id: [u8; 32],
         pub height: u32,
-        pub raw: String,
-        pub chainwork: String,
+        /// Exactly one Bitcoin wire header. Includes the parent at bytes 4..36.
+        pub raw: [u8; 80],
+        /// Accumulated work in big-endian order.
+        pub chainwork: [u8; 32],
         pub times: Vec<u32>,
         pub epoch_start: u32,
     }
@@ -172,10 +171,10 @@ pub mod tables {
     pub struct Canonical {
         #[primary_key]
         pub height: u32,
-        pub id: String,
+        pub id: [u8; 32],
     }
     /// A signet header with the proof of its block signature: the raw coinbase transaction and the
-    /// coinbase's Merkle branch (transaction-ID hex, leaf to root).
+    /// coinbase's Merkle branch (32-byte hashes in Bitcoin wire order, leaf to root).
     #[derive(
         Clone,
         Debug,
@@ -187,12 +186,17 @@ pub mod tables {
         psio::Serde,
     )]
     pub struct SignetBlock {
-        pub header: String,
-        pub coinbase: String,
-        pub branch: Vec<String>,
+        pub header: [u8; 80],
+        pub coinbase: Vec<u8>,
+        pub branch: Vec<[u8; 32]>,
     }
 }
 pub use tables::*;
+/// Only the display boundary formats the wire hash as a Bitcoin block ID.
+pub fn display_hash(id: [u8; 32]) -> String {
+    btc::bitcoin::BlockHash::from_byte_array(id).to_string()
+}
+
 fn must<T>(r: btc::Result<T>) -> T {
     r.unwrap_or_else(|e| abort_message(&e))
 }
@@ -202,31 +206,47 @@ pub fn config() -> Relay {
         .get(&())
         .expect("Relay not initialized")
 }
-pub fn row(id: &str) -> HeaderRow {
+pub fn row(id: &[u8; 32]) -> HeaderRow {
     HeaderTable::read()
         .get_index_pk()
-        .get(&id.to_string())
+        .get(id)
         .expect("Unknown Bitcoin header")
+}
+// The table belongs to this service. Serialize the primary key with the
+// table itself, then project only the fields needed from a single row buffer.
+// The view cannot escape the closure. Foreign callers never supply this data.
+fn with_header<T>(id: &[u8; 32], f: impl FnOnce(psio::PsszView<'_, HeaderRow>) -> T) -> Option<T> {
+    let table = HeaderTable::read();
+    let key = table.serialize_key(0, id);
+    let bytes = kv_get_bytes(table.handle(), &key.data)?;
+    Some(f(psio::PsszView::trusted(&bytes)))
+}
+
+fn raw_header(h: psio::PsszView<'_, HeaderRow>) -> &[u8; 80] {
+    h.raw().bytes().try_into().unwrap()
+}
+fn work(h: psio::PsszView<'_, HeaderRow>) -> Work {
+    Work::from_be_bytes(h.chainwork().bytes().try_into().unwrap())
+}
+fn tip_time(c: &Relay) -> u32 {
+    with_header(&c.tip, |h| timestamp(raw_header(h))).expect("Unknown Bitcoin header")
 }
 /// The relay as a page shows it: the newest block's time is its header's.
 pub fn shown(c: &Relay) -> Shown {
     Shown {
         network: c.network.clone(),
         height: c.height,
-        time: btc::header(&row(&c.tip).raw).map_or(0, |h| h.time),
+        time: tip_time(c),
         required: c.required,
         first: c.checkpoint_height,
         paused: c.paused,
         reason: c.reason.clone(),
     }
 }
-/// A block of the selected chain as a page lists it.
-fn shown_header(h: &HeaderRow) -> ShownHeader {
-    ShownHeader {
-        height: h.height,
-        id: h.id.clone(),
-        time: btc::header(&h.raw).map_or(0, |header| header.time),
-    }
+// Bitcoin's nTime is always a little-endian u32 at this offset. All
+// headers passed here have already been validated on insertion.
+fn timestamp(raw: &[u8; 80]) -> u32 {
+    u32::from_le_bytes(raw[68..72].try_into().unwrap())
 }
 /// A text as an event says it: one that is too long is said empty.
 fn said<const N: usize>(text: &str) -> psio::pssz::BoundedString<N> {
@@ -235,25 +255,23 @@ fn said<const N: usize>(text: &str) -> psio::pssz::BoundedString<N> {
 }
 /// Says the relay as it is now, to everybody.
 fn say_state(c: &Relay) {
-    let s = shown(c);
     RelayUi::State {
-        network: said(&s.network),
-        height: s.height,
-        time: s.time,
-        required: s.required,
-        first: s.first,
-        paused: s.paused,
-        reason: said(&s.reason),
+        network: said(&c.network),
+        height: c.height,
+        time: tip_time(c),
+        required: c.required,
+        first: c.checkpoint_height,
+        paused: c.paused,
+        reason: said(&c.reason),
     }
     .emit_public();
 }
 /// Says that the block at a height of the selected chain is now this one,
 /// to everybody.
-fn say_header(h: &HeaderRow) {
-    let s = shown_header(h);
+fn say_header(s: &ShownHeader) {
     RelayUi::Header {
         height: s.height,
-        id: said(&s.id),
+        id: s.id,
         time: s.time,
     }
     .emit_public();
@@ -261,9 +279,10 @@ fn say_header(h: &HeaderRow) {
 /// Keeps the relay's row as a transaction's headers left it, and says it
 /// if what a page shows of it changed (the newest block, or that it
 /// stopped).
-fn keep(before: &Relay, c: &Relay) {
+fn keep(before: [u8; 32], c: &Relay) {
     RelayTable::read_write().put(c).unwrap();
-    if (&before.tip, before.paused, &before.reason) != (&c.tip, c.paused, &c.reason) {
+    // Each caller requires a running relay. A new pause always changes the state.
+    if before != c.tip || c.paused {
         say_state(c);
     }
 }
@@ -284,21 +303,21 @@ fn now() -> u64 {
 pub fn live() -> Relay {
     let c = config();
     assert!(!c.paused, "Bitcoin relay paused");
-    let tip = must(btc::header(&row(&c.tip).raw));
+    let time = tip_time(&c);
     assert!(
-        (tip.time as u64).saturating_add(21600) >= now(),
+        (time as u64).saturating_add(21600) >= now(),
         "Bitcoin relay is stale"
     );
     c
 }
-pub fn confirmed(id: &str) -> HeaderRow {
+pub fn confirmed(id: &[u8; 32]) -> HeaderRow {
     let c = live();
     let h = row(id);
     assert!(h.height >= c.checkpoint_height, "Proof predates checkpoint");
     assert!(
         c.height
             .checked_sub(h.height)
-            .map(|n| n + 1 >= c.required)
+            .map(|n| n >= c.required - 1)
             .unwrap_or(false),
         "Insufficient Bitcoin confirmations"
     );
@@ -307,7 +326,7 @@ pub fn confirmed(id: &str) -> HeaderRow {
             .get_index_pk()
             .get(&h.height)
             .map(|r| r.id),
-        Some(h.id.clone()),
+        Some(h.id),
         "Proof is not on selected chain"
     );
     h
@@ -317,80 +336,100 @@ pub fn confirmed(id: &str) -> HeaderRow {
 /// paused itself; the caller stores `c` in either case.
 fn accept(
     c: &mut Relay,
-    raw: String,
-    signet: Option<(&btc::SignetParams, &str, &[String])>,
+    raw: [u8; 80],
+    signet: Option<(&btc::SignetParams, &[u8], &[[u8; 32]])>,
+    now: u64,
 ) -> bool {
-    let h = must(btc::header(&raw));
-    let id = h.block_hash().to_string();
-    if HeaderTable::read().get_index_pk().get(&id).is_some() {
+    let h = must(btc::header_bytes(&raw));
+    let id = h.block_hash().to_byte_array();
+    let table = HeaderTable::read();
+    let key = table.serialize_key(0, &id);
+    // kv_get_into requires a nonempty destination. One byte is enough to
+    // distinguish a duplicate from an absent row.
+    if kv_get_into(table.handle(), &key.data, &mut [0], 0).is_some() {
         return true;
     }
-    let parent = row(&h.prev_blockhash.to_string());
-    assert!(
-        parent.height >= c.checkpoint_height,
-        "Fork precedes relay checkpoint"
-    );
-    let height = parent
-        .height
-        .checked_add(1)
-        .expect("Bitcoin height overflow");
-    let parent_header = must(btc::header(&parent.raw));
-    must(btc::validate_next_header(
-        &raw,
-        height,
-        &parent_header,
-        &parent.times,
-        parent.epoch_start,
-        &c.network,
-        now(),
-    ));
+    let parent_id = h.prev_blockhash.to_byte_array();
+    let (height, mut times, start, parent_work) = with_header(&parent_id, |parent| {
+        let previous = parent.height().get();
+        assert!(
+            previous >= c.checkpoint_height,
+            "Fork precedes relay checkpoint"
+        );
+        let height = previous.checked_add(1).expect("Bitcoin height overflow");
+        let start = parent.epoch_start().get();
+        let mut times = Vec::with_capacity(11);
+        times.extend(parent.times().iter().map(|t| t.get()));
+        must(btc::validate_parsed_header(
+            &h,
+            height,
+            &must(btc::header_bytes(raw_header(parent))),
+            &times,
+            start,
+            &c.network,
+            now,
+        ));
+        (height, times, start, work(parent))
+    })
+    .expect("Unknown Bitcoin header");
     if let Some((params, coinbase, branch)) = signet {
         // Proof of work alone means little on signet: require the block signature.
-        must(btc::verify_signet_block(&h, coinbase, branch, params));
+        must(btc::verify_signet_bytes(&h, coinbase, branch, params));
     }
-    let mut times = parent.times.clone();
-    times.push(h.time);
-    if times.len() > 11 {
+    if times.len() == 11 {
         times.remove(0);
     }
-    let epoch_start = if height % 2016 == 0 {
-        h.time
-    } else {
-        parent.epoch_start
-    };
-    let parent_work = must(btc::work(&parent.chainwork));
+    times.push(h.time);
+    let epoch_start = if height % 2016 == 0 { h.time } else { start };
     let chainwork = parent_work + h.work();
     assert!(chainwork > parent_work, "Chainwork overflow");
     let candidate = HeaderRow {
-        id: id.clone(),
-        parent: parent.id,
+        id,
         height,
         raw,
-        chainwork: btc::work_hex(chainwork),
+        chainwork: chainwork.to_be_bytes(),
         times,
         epoch_start,
     };
     HeaderTable::read_write().put(&candidate).unwrap();
-    if chainwork <= must(btc::work(&row(&c.tip).chainwork)) {
+    // Appending to the selected tip is the common case. Its work is
+    // already known to be lower and no fork traversal is necessary.
+    if parent_id != c.tip && chainwork <= with_header(&c.tip, work).expect("Unknown Bitcoin header")
+    {
         return true;
     }
-    let mut path = vec![];
-    let mut cursor = candidate;
-    while CanonicalTable::read()
-        .get_index_pk()
-        .get(&cursor.height)
-        .map(|v| v.id)
-        != Some(cursor.id.clone())
+    let mut path = vec![ShownHeader {
+        id,
+        height,
+        time: h.time,
+    }];
+    let mut parent = parent_id;
+    let mut fork = height - 1;
+    while parent != c.tip
+        && CanonicalTable::read()
+            .get_index_pk()
+            .get(&fork)
+            .map(|r| r.id)
+            != Some(parent)
     {
         if path.len() >= 129 {
             c.paused = true;
             c.reason = "Higher-work fork exceeds bounded reorganization window".into();
             return false;
         }
-        path.push(cursor.clone());
-        cursor = row(&cursor.parent);
+        parent = with_header(&parent, |row| {
+            let bytes = raw_header(row);
+            path.push(ShownHeader {
+                id: parent,
+                height: fork,
+                time: timestamp(bytes),
+            });
+            bytes[4..36].try_into().unwrap()
+        })
+        .expect("Unknown Bitcoin header");
+        fork = fork.checked_sub(1).expect("Unlinked header history");
     }
-    if cursor.height < c.protected_height {
+    if fork < c.protected_height {
         c.paused = true;
         c.reason = format!(
             "Higher-work fork removes accepted Bitcoin state at height {}",
@@ -398,10 +437,8 @@ fn accept(
         );
         return false;
     }
-    for old in height + 1..=c.height {
-        if let Some(r) = CanonicalTable::read().get_index_pk().get(&old) {
-            CanonicalTable::read_write().remove(&r);
-        }
+    for old in (height..c.height).map(|n| n + 1) {
+        CanonicalTable::read_write().erase(&old);
     }
     for h in path {
         say_header(&h);
@@ -421,7 +458,7 @@ fn accept(
 pub mod service {
     use super::*;
     #[action]
-    fn init(network: String, checkpoint_height: u32, context: Vec<String>, required: u32) {
+    fn init(network: String, checkpoint_height: u32, context: Vec<[u8; 80]>, required: u32) {
         assert_eq!(
             get_sender(),
             Wrapper::SERVICE,
@@ -437,10 +474,10 @@ pub mod service {
         assert!(
             !context.is_empty()
                 && context.len() <= 2027
-                && context.len() as u32 <= checkpoint_height + 1,
+                && context.len() as u32 - 1 <= checkpoint_height,
             "Checkpoint context bounds"
         );
-        let start = checkpoint_height + 1 - context.len() as u32;
+        let start = checkpoint_height - (context.len() as u32 - 1);
         assert!(
             start <= needed,
             "Checkpoint lacks timestamp/difficulty context"
@@ -448,10 +485,10 @@ pub mod service {
         let mut times = Vec::new();
         let mut epoch_start = 0;
         let mut previous = None;
-        let mut sum = btc::work(&"00".repeat(32)).unwrap();
-        let mut tip = String::new();
-        for (n, raw) in context.iter().enumerate() {
-            let h = must(btc::header(raw));
+        let mut sum = Work::from_be_bytes([0; 32]);
+        let mut tip = [0; 32];
+        for (n, raw) in context.into_iter().enumerate() {
+            let h = must(btc::header_bytes(&raw));
             must(btc::check_pow(&h, &network));
             if let Some(id) = previous {
                 assert_eq!(h.prev_blockhash, id, "Checkpoint context is not linked");
@@ -464,30 +501,27 @@ pub mod service {
             if times.len() > 11 {
                 times.remove(0);
             }
-            tip = h.block_hash().to_string();
+            let hash = h.block_hash();
+            tip = hash.to_byte_array();
             sum = sum + h.work();
-            previous = Some(h.block_hash());
+            previous = Some(hash);
             HeaderTable::read_write()
                 .put(&HeaderRow {
-                    id: tip.clone(),
-                    parent: h.prev_blockhash.to_string(),
+                    id: tip,
                     height,
-                    raw: raw.clone(),
-                    chainwork: btc::work_hex(sum),
+                    raw,
+                    chainwork: sum.to_be_bytes(),
                     times: times.clone(),
                     epoch_start,
                 })
                 .unwrap();
             CanonicalTable::read_write()
-                .put(&Canonical {
-                    height,
-                    id: tip.clone(),
-                })
+                .put(&Canonical { height, id: tip })
                 .unwrap();
         }
         let c = Relay {
             network,
-            checkpoint: tip.clone(),
+            checkpoint: tip,
             checkpoint_height,
             tip,
             height: checkpoint_height,
@@ -500,7 +534,7 @@ pub mod service {
         say_state(&c);
     }
     #[action]
-    fn headers(headers: Vec<String>) {
+    fn headers(headers: Vec<[u8; 80]>) {
         assert!(
             !headers.is_empty() && headers.len() <= 32,
             "Header submission limit"
@@ -511,13 +545,14 @@ pub mod service {
             must(btc::signet_params(&c.network)).is_none(),
             "Signet headers need their block-signature proof: use signetHeaders"
         );
-        let before = c.clone();
+        let before = c.tip;
+        let now = now();
         for raw in headers {
-            if !accept(&mut c, raw, None) {
+            if !accept(&mut c, raw, None, now) {
                 break;
             }
         }
-        keep(&before, &c);
+        keep(before, &c);
     }
     /// Signet: each header with its coinbase transaction and the coinbase's Merkle branch. The
     /// block signature is verified and the proof discarded; only the header is stored.
@@ -530,20 +565,22 @@ pub mod service {
         let mut c = config();
         assert!(!c.paused, "Relay paused");
         let params = must(btc::signet_params(&c.network)).expect("Not a signet relay");
-        let before = c.clone();
+        let before = c.tip;
+        let now = now();
         for b in blocks {
             if !accept(
                 &mut c,
                 b.header,
-                Some((&params, b.coinbase.as_str(), b.branch.as_slice())),
+                Some((&params, &b.coinbase, &b.branch)),
+                now,
             ) {
                 break;
             }
         }
-        keep(&before, &c);
+        keep(before, &c);
     }
     #[action]
-    fn protect(block: String) {
+    fn protect(block: [u8; 32]) {
         assert_eq!(
             get_sender(),
             account!("btc"),
@@ -571,7 +608,7 @@ pub mod service {
         say_state(&c);
     }
     #[action]
-    fn check(block: String) -> HeaderRow {
+    fn check(block: [u8; 32]) -> HeaderRow {
         confirmed(&block)
     }
     #[action]
@@ -612,14 +649,19 @@ pub mod service {
             .range(c.checkpoint_height..=c.height)
             .rev()
             .take(count.min(MAX_SHOWN_HEADERS) as usize)
-            .filter_map(|at| HeaderTable::read().get_index_pk().get(&at.id))
-            .map(|h| shown_header(&h))
+            .filter_map(|at| {
+                with_header(&at.id, |h| ShownHeader {
+                    id: at.id,
+                    height: at.height,
+                    time: timestamp(raw_header(h)),
+                })
+            })
             .collect()
     }
     /// A stored header by its block hash, or none. It says nothing of
     /// whether the block is confirmed or the relay live: `check` does.
     #[action]
-    fn findHeader(block: String) -> Option<HeaderRow> {
+    fn findHeader(block: [u8; 32]) -> Option<HeaderRow> {
         HeaderTable::read().get_index_pk().get(&block)
     }
     /// The header at a height of the selected chain, or none.
@@ -634,5 +676,35 @@ pub mod service {
     }
 }
 
-#[cfg(test)]
+// psibase::Chain exposes the transaction, event and HTTP APIs only to
+// the Wasm psitest runner. Codec tests also run as ordinary Cargo tests.
+#[cfg(all(test, target_family = "wasm"))]
 mod tests;
+
+#[test]
+fn row_projection_borrows_the_original_header() {
+    let time = 1_700_000_000u32;
+    let mut raw = [0; 80];
+    raw[4..36].fill(0x12);
+    raw[68..72].copy_from_slice(&time.to_le_bytes());
+    raw[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+    let header = btc::header_bytes(&raw).unwrap();
+    let row = HeaderRow {
+        id: header.block_hash().to_byte_array(),
+        height: 12,
+        raw,
+        chainwork: header.work().to_be_bytes(),
+        times: vec![time; 11],
+        epoch_start: time,
+    };
+    let encoded = psio::to_pssz(&row);
+    let view = psio::PsszView::<HeaderRow>::new_strict(&encoded).unwrap();
+    let bytes = raw_header(view);
+    assert!(encoded.as_ptr_range().contains(&bytes.as_ptr()));
+    assert_eq!(*bytes, row.raw);
+    assert_eq!(bytes[4..36], header.prev_blockhash.to_byte_array());
+    assert_eq!(work(view), header.work());
+    assert_eq!(timestamp(bytes), header.time);
+    assert_eq!(display_hash(row.id), header.block_hash().to_string());
+    assert!(psio::PsszView::<HeaderRow>::new_strict(&encoded[..encoded.len() - 1]).is_err());
+}

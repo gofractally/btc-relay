@@ -15,6 +15,3 @@ psibase_macros = "*"
 psibase_service = "*"
 serde = "*"
 btcbridge-core = { path = "../btcbridge-core" }
-
-[dev-dependencies]
-serde_json = "*"
