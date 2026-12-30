@@ -1,0 +1,16 @@
+{
+  "source": "bf6350c144510068053112e7e162ad9df7e4246c",
+  "packages": {
+    "deps/btcrelay": "bafybeihe55bmnk34d3wfqo62hcyhp4akukjilozhd7eftwmvjak4fys2gy",
+    "libraries/btcbridge-core": "bafybeibv44h7emd5icfrmgkfvimf6jpywf767qyg4k23v4aj6fhapr5ffu",
+    "libraries/btcrelay": "bafybeidb2nlp3dnbaxbzdmz2sqyxl445jnzwzilrhmcyw2teaeh4klz4ie"
+  },
+  "contracts": {
+    "btcrelay": {
+      "origin": "https://github.com/gofractally/btc-relay.git",
+      "commit": "bf6350c144510068053112e7e162ad9df7e4246c",
+      "tree": "29c42a99ddd6be5bab586c659eeb3a420548c812",
+      "lockSha256": "b6f37069322c0c1e8ec92b3dcdfcd94c7b718718603b5db8c291aa60d3e9d0f0"
+    }
+  }
+}

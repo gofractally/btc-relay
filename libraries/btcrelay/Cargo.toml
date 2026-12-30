@@ -1,12 +1,12 @@
 [package]
-name = "btcrelay-query"
-version = "0.0.0"
+name = "btcrelay"
+version = "0.29.0"
 edition = "2021"
 publish = false
 
 [lib]
 path = "src/lib.rs"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 psio = "*"
@@ -14,4 +14,4 @@ psibase = "*"
 psibase_macros = "*"
 psibase_service = "*"
 serde = "*"
-btcrelay = { path = "../btcrelay" }
+btcbridge-core = { path = "../btcbridge-core" }

@@ -1,8 +1,0 @@
-{
-  "name": "Bitcoin relay",
-  "summary": "Inspect the selected Bitcoin chain, block headers and confirmation depth for proofs.",
-  "category": "network",
-  "links": {
-    "source": "https://github.com/gofractally/btc-relay"
-  }
-}
