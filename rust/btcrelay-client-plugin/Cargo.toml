@@ -14,5 +14,3 @@ btcrelay = { path = "../btcrelay" }
 psibase = "*"
 psibase_client_plugin = "*"
 psio = "*"
-serde = "*"
-serde_json = "*"

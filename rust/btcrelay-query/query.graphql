@@ -38,8 +38,10 @@ type Relay {
 "A block of the chain the relay selected."
 type Header {
   height: Int!
-  "The block's hash as Bitcoin shows it."
-  id: String!
+  "The block hash in Bitcoin wire order."
+  id: BlockId!
   "The block's own time, as its header says it (seconds since 1970)."
   time: Int!
 }
+
+scalar BlockId

@@ -45,23 +45,17 @@ use psibase::UiEvents;
 use psibase_client_plugin::live::Live;
 use psibase_client_plugin::{self as pcp, host, Error, Result, Signal};
 pub use queries::RELAY_QUERY;
-use serde::Deserialize;
 use std::cell::{Cell, RefCell};
 
 /// The most blocks kept, and answered: the newest of the relay's chain.
 pub const WINDOW: usize = 100;
 
-/// A block of the relay's chain as it is kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Block {
-    pub height: u32,
-    pub id: String,
-    pub time: u32,
-}
+/// The query's selected row is also the cached block format.
+pub use queries::query::DataHeaders as Block;
 
 /// The relay as it is kept: its state, and the newest blocks of its
 /// chain, newest first (at most [`WINDOW`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     pub relay: Relay,
     pub blocks: Vec<Block>,
@@ -132,36 +126,6 @@ fn forget() {
 // READING THE RELAY'S QUERY SERVICE
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct RawRelay {
-    network: String,
-    height: u32,
-    time: u32,
-    required: u32,
-    first: u32,
-    paused: bool,
-    reason: String,
-}
-
-#[derive(Deserialize)]
-struct RawHeader {
-    height: u32,
-    id: String,
-    time: u32,
-}
-
-#[derive(Deserialize)]
-struct Data {
-    relay: Option<RawRelay>,
-    headers: Vec<RawHeader>,
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    data: Option<Data>,
-    errors: Option<serde_json::Value>,
-}
-
 /// The blocks as they are kept: newest first, one at a height, the newest
 /// [`WINDOW`] of them.
 fn ordered(mut blocks: Vec<Block>) -> Vec<Block> {
@@ -174,60 +138,29 @@ fn ordered(mut blocks: Vec<Block>) -> Vec<Block> {
 /// What the query service's answer to [`RELAY_QUERY`] says. A relay that
 /// is not set up is answered null: that is a state (`ready` false), not a
 /// failure.
-pub fn value_of(text: &str) -> Result<Shown> {
-    let answer: Answer = serde_json::from_str(text)
-        .map_err(|_| Error::new("the relay's answer could not be read"))?;
-    // (No refusal is no `errors`, a null, or an empty list.)
-    let refused = answer.errors.filter(|errors| {
-        !errors.is_null() && errors.as_array().map_or(true, |list| !list.is_empty())
-    });
-    match (answer.data, refused) {
-        (Some(data), None) => Ok(Shown {
-            relay: data.relay.map_or_else(Relay::default, |raw| Relay {
-                ready: true,
-                network: raw.network,
-                height: raw.height,
-                time: raw.time,
-                required: raw.required,
-                first: raw.first,
-                paused: raw.paused,
-                reason: raw.reason,
-            }),
-            blocks: ordered(
-                data.headers
-                    .into_iter()
-                    .map(|raw| Block {
-                        height: raw.height,
-                        id: raw.id,
-                        time: raw.time,
-                    })
-                    .collect(),
-            ),
+pub fn value_of(body: &[u8]) -> Result<Shown> {
+    let data = queries::data_of(body).map_err(Error::new)?;
+    Ok(Shown {
+        relay: data.relay.map_or_else(Relay::default, |raw| Relay {
+            ready: true,
+            network: raw.network,
+            height: raw.height,
+            time: raw.time,
+            required: raw.required,
+            first: raw.first,
+            paused: raw.paused,
+            reason: raw.reason,
         }),
-        (_, errors) => Err(Error::new(format!(
-            "the relay refused: {}",
-            errors.unwrap_or_default()
-        ))),
-    }
+        blocks: ordered(data.headers),
+    })
 }
 
-/// Makes the read: the relay and the block it was read at (0: the node
-/// did not say).
+/// Read a prepared binary query with the block stamp needed for event ordering.
 async fn read() -> Result<(Shown, u32)> {
-    let stamped = match host::read(RELAY_QUERY.to_string()).await {
-        Ok(read) => read,
-        // (A client without that service: the plain query, whose answer
-        // says no block.)
-        Err(e) if e.is_unknown_method() => psibase_client_plugin::stamp::Stamped {
-            body: host::query(RELAY_QUERY.to_string()).await?.into_bytes(),
-            block: None,
-        },
-        Err(e) => return Err(e),
-    };
-    let text = String::from_utf8(stamped.body)
-        .map_err(|_| Error::new("the relay's answer could not be read"))?;
+    let request = host::Query::pql(queries::request().map_err(Error::new)?);
+    let stamped = host::proxy().read(request).await?;
     Ok((
-        value_of(&text)?,
+        value_of(&stamped.body)?,
         stamped.block.map_or(0, |block| block.number),
     ))
 }
@@ -283,27 +216,20 @@ fn put(have: &mut Shown, event: RelayUi) -> Took {
             Took::Changed
         }
         RelayUi::Header { height, id, time } => {
-            let said = Block {
-                height,
-                id: id.into_inner(),
-                time,
-            };
-            if have.blocks.iter().any(|block| *block == said) {
-                return Took::Nothing;
+            let said = Block { height, id, time };
+            let blocks = &mut have.blocks;
+            match blocks.binary_search_by(|block| height.cmp(&block.height)) {
+                Ok(at) if blocks[at] == said => return Took::Nothing,
+                Ok(at) => blocks[at] = said,
+                Err(at) if at >= WINDOW => return Took::Nothing,
+                Err(at) => {
+                    if blocks.len() == WINDOW {
+                        blocks.pop();
+                    }
+                    blocks.insert(at, said);
+                }
             }
-            // A block older than every one kept, with the window full, is
-            // not among the newest.
-            let mut blocks = std::mem::take(&mut have.blocks);
-            blocks.retain(|block| block.height != height);
-            blocks.push(said);
-            let blocks = ordered(blocks);
-            let changed = blocks.iter().any(|block| block.height == height);
-            have.blocks = blocks;
-            if changed {
-                Took::Changed
-            } else {
-                Took::Nothing
-            }
+            Took::Changed
         }
     }
 }
@@ -361,15 +287,15 @@ pub struct Root {
 impl Root {
     /// What is kept, or why it could not be read; none (and this run
     /// needs it read) where nothing is kept.
-    fn kept(&self) -> std::result::Result<Option<Shown>, String> {
-        match KEPT.with(|kept| kept.borrow().as_ref().map(|k| k.value.clone())) {
-            Some(Ok(shown)) => Ok(Some(shown)),
-            Some(Err(why)) => Err(why),
+    fn kept<T>(&self, project: impl FnOnce(&Shown) -> T) -> std::result::Result<Option<T>, String> {
+        KEPT.with(|kept| match kept.borrow().as_ref().map(|k| &k.value) {
+            Some(Ok(shown)) => Ok(Some(project(shown))),
+            Some(Err(why)) => Err(why.clone()),
             None => {
                 self.needs.set(true);
                 Ok(None)
             }
-        }
+        })
     }
 }
 
@@ -386,7 +312,7 @@ impl Root {
     /// another number of confirmations (the service says its state to
     /// everybody; no read).
     fn relay(&self) -> std::result::Result<Option<Relay>, String> {
-        Ok(self.kept()?.map(|shown| shown.relay))
+        self.kept(|shown| shown.relay.clone())
     }
 
     /// The newest blocks of the chain the relay selected, newest first:
@@ -396,26 +322,30 @@ impl Root {
     /// more work puts other blocks in their place (the service says each
     /// block to everybody; no read).
     fn headers(&self) -> std::result::Result<Vec<Header>, String> {
-        let Some(shown) = self.kept()? else {
-            return Ok(Vec::new());
-        };
-        let relay = &shown.relay;
-        Ok(shown
-            .blocks
-            .iter()
-            .map(|block| {
-                let confirmations = (relay.height + 1).saturating_sub(block.height);
-                Header {
-                    height: block.height,
-                    id: block.id.clone(),
-                    time: block.time,
-                    confirmations,
-                    provable: relay.ready
-                        && block.height >= relay.first
-                        && confirmations >= relay.required,
-                }
-            })
-            .collect())
+        Ok(self
+            .kept(|shown| {
+                let relay = &shown.relay;
+                shown
+                    .blocks
+                    .iter()
+                    .map(|block| {
+                        let confirmations = relay
+                            .height
+                            .checked_sub(block.height)
+                            .map_or(0, |depth| depth.saturating_add(1));
+                        Header {
+                            height: block.height,
+                            id: btcrelay::display_hash(block.id),
+                            time: block.time,
+                            confirmations,
+                            provable: relay.ready
+                                && block.height >= relay.first
+                                && confirmations >= relay.required,
+                        }
+                    })
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 }
 
@@ -565,7 +495,7 @@ fn followed(now: bool) {
 /// One subscription to the service as `user`: every event it is sent is
 /// put in place of what is kept. Returns when the stream ends.
 async fn listen(user: &str, again: bool) -> Result<()> {
-    let mut updates = host::subscribe(RELAY_QUERY);
+    let mut updates = host::subscribe_pql(queries::request().map_err(Error::new)?);
     let mut first = true;
     while let Some(update) = updates.next().await {
         let update = update?;
@@ -668,47 +598,91 @@ psibase_client_plugin::export! {
 mod tests {
     use super::*;
 
+    fn answer(data: queries::Data) -> Vec<u8> {
+        let packed = psio::to_pssz(&data);
+        let mut response = vec![0u8];
+        response.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        response.extend(packed);
+        response.extend(psio::to_pssz(&Vec::<psio::graphql::FieldError>::new()));
+        response
+    }
+
     #[test]
     fn a_relay_that_is_not_set_up_is_a_state_and_a_refusal_is_a_failure() {
-        assert_eq!(
-            value_of(r#"{"data":{"relay":null,"headers":[]}}"#).unwrap(),
-            Shown::default()
+        let empty = queries::Data {
+            relay: None,
+            headers: vec![],
+        };
+        assert_eq!(value_of(&answer(empty)).unwrap(), Shown::default());
+        let data = queries::Data {
+            relay: Some(queries::query::DataRelay {
+                network: "regtest".into(),
+                height: 14,
+                time: 1_700_000_000,
+                required: 2,
+                first: 11,
+                paused: false,
+                reason: String::new(),
+            }),
+            headers: vec![
+                Block {
+                    height: 13,
+                    id: [13; 32],
+                    time: 1_699_999_400,
+                },
+                Block {
+                    height: 14,
+                    id: [14; 32],
+                    time: 1_700_000_000,
+                },
+            ],
+        };
+        let shown = value_of(&answer(data)).unwrap();
+        assert_eq!(shown.relay.height, 14);
+        assert!(shown.relay.ready);
+        assert_eq!(shown.blocks[0].id, [14; 32]);
+        assert_eq!(shown.blocks[1].height, 13);
+        for bad in [&[0][..], &[1], &[2], b"{}"] {
+            assert!(value_of(bad).is_err());
+        }
+    }
+    #[test]
+    fn blocks_in_one_fork_replace_existing_heights_without_resorting() {
+        let mut shown = Shown::default();
+        for h in [9u32, 12, 10, 11, 11] {
+            put(
+                &mut shown,
+                RelayUi::Header {
+                    height: h,
+                    id: [h as u8; 32],
+                    time: h,
+                },
+            );
+        }
+        put(
+            &mut shown,
+            RelayUi::Header {
+                height: 11,
+                id: [99; 32],
+                time: 11,
+            },
         );
-        let shown = value_of(
-            r#"{"data":{"relay":{"network":"regtest","height":14,"time":1700000000,"required":2,"first":11,"paused":false,"reason":""},"headers":[{"height":13,"id":"0d","time":1699999400},{"height":14,"id":"0e","time":1700000000}]},"errors":[]}"#,
-        )
-        .unwrap();
-        let relay = &shown.relay;
         assert_eq!(
-            (
-                relay.ready,
-                relay.network.as_str(),
-                relay.height,
-                relay.time,
-                relay.required,
-                relay.first
-            ),
-            (true, "regtest", 14, 1_700_000_000, 2, 11)
+            shown.blocks.iter().map(|b| b.id[0]).collect::<Vec<_>>(),
+            [12, 99, 10, 9]
         );
-        // Kept newest first, however they were answered.
-        assert_eq!(
-            shown.blocks.iter().map(|b| b.height).collect::<Vec<_>>(),
-            [14, 13]
-        );
-        assert!(value_of(r#"{"errors":[{"message":"no"}]}"#).is_err());
-        assert!(value_of("not json").is_err());
     }
 
     #[test]
     fn only_the_newest_blocks_are_kept_one_at_a_height() {
-        let block = |height: u32, id: &str| Block {
+        let block = |height: u32, id: u8| Block {
             height,
-            id: id.to_string(),
+            id: [id; 32],
             time: height,
         };
         let many: Vec<Block> = (0..150)
-            .map(|h| block(h, "a"))
-            .chain([block(149, "b")])
+            .map(|h| block(h, 1))
+            .chain([block(149, 2)])
             .collect();
         let kept = ordered(many);
         assert_eq!(kept.len(), WINDOW);

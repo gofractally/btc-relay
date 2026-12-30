@@ -15,6 +15,7 @@ use crate::{Relay, RelayTable, Wrapper};
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
+use btcbridge_core::bitcoin;
 use psibase::*;
 
 const APP: AccountNumber = Wrapper::SERVICE;
@@ -39,8 +40,10 @@ fn mine(parent: BlockHash, time: u32, salt: u8) -> Header {
     }
     header
 }
-fn raw(header: &Header) -> String {
-    bitcoin::consensus::encode::serialize_hex(header)
+fn raw(header: &Header) -> [u8; 80] {
+    bitcoin::consensus::encode::serialize(header)
+        .try_into()
+        .unwrap()
 }
 /// `count` headers, each on the one before, ten minutes apart.
 fn chain_of(mut parent: BlockHash, mut time: u32, count: usize, salt: u8) -> Vec<Header> {
@@ -91,7 +94,7 @@ fn only_the_relays_own_account_sets_the_checkpoint_and_only_once(
 ) -> Result<(), Error> {
     chain.start_block_at(psibase::BlockTime::from_ticks(NOW as u32));
     chain.new_account(account!("alice"))?;
-    let context: Vec<String> = chain_of(BlockHash::all_zeros(), FIRST, 12, 0)
+    let context: Vec<[u8; 80]> = chain_of(BlockHash::all_zeros(), FIRST, 12, 0)
         .iter()
         .map(raw)
         .collect();
@@ -172,18 +175,18 @@ fn anyone_adds_a_header_that_links_and_carries_its_proof_of_work(
     let relay = state(&chain);
     assert_eq!(
         (relay.height, relay.tip),
-        (14, more[2].block_hash().to_string())
+        (14, more[2].block_hash().to_byte_array())
     );
     // Sent again, they change nothing.
     alice().headers(more.iter().map(raw).collect()).get()?;
     assert_eq!(state(&chain).height, 14);
     // What a query service asks: a header by its hash, or none.
     let found = alice()
-        .findHeader(more[0].block_hash().to_string())
+        .findHeader(more[0].block_hash().to_byte_array())
         .get()?
         .unwrap();
     assert_eq!(found.height, 12);
-    assert!(alice().findHeader("00".repeat(32)).get()?.is_none());
+    assert!(alice().findHeader([0; 32]).get()?.is_none());
     Ok(())
 }
 
@@ -194,27 +197,23 @@ fn a_block_is_confirmed_only_when_it_is_buried_deep_enough(chain: Chain) -> Resu
     let alice = || Wrapper::push_from(&chain, account!("alice"));
     let (tip, time) = after(&context);
     let more = chain_of(tip, time, 3, 0);
-    let block = more[0].block_hash().to_string();
+    let block = more[0].block_hash().to_byte_array();
 
     // Block 12 alone: one confirmation of the three required. With 13: two.
     alice().headers(vec![raw(&more[0])]).get()?;
-    assert!(
-        refused(alice().check(block.clone()).get()).contains("Insufficient Bitcoin confirmations")
-    );
+    assert!(refused(alice().check(block).get()).contains("Insufficient Bitcoin confirmations"));
     alice().headers(vec![raw(&more[1])]).get()?;
-    assert!(
-        refused(alice().check(block.clone()).get()).contains("Insufficient Bitcoin confirmations")
-    );
+    assert!(refused(alice().check(block).get()).contains("Insufficient Bitcoin confirmations"));
     // With 14 it counts: the block itself and two on top.
     alice().headers(vec![raw(&more[2])]).get()?;
-    assert_eq!(alice().check(block.clone()).get()?.height, 12);
+    assert_eq!(alice().check(block).get()?.height, 12);
 
     // Only the relay's own account changes the depth; on regtest it may lower it.
     assert!(refused(alice().setRequired(1).get()).contains("Relay confirmation policy authority"));
     Wrapper::push_from(&chain, APP).setRequired(1).get()?;
     assert_eq!(
         alice()
-            .check(more[2].block_hash().to_string())
+            .check(more[2].block_hash().to_byte_array())
             .get()?
             .height,
         14
@@ -234,7 +233,7 @@ fn the_chain_with_the_most_work_is_the_one_that_counts(chain: Chain) -> Result<(
     alice().headers(first.iter().map(raw).collect()).get()?;
     assert_eq!(
         alice()
-            .check(first[0].block_hash().to_string())
+            .check(first[0].block_hash().to_byte_array())
             .get()?
             .height,
         12
@@ -242,23 +241,23 @@ fn the_chain_with_the_most_work_is_the_one_that_counts(chain: Chain) -> Result<(
     let fork = chain_of(tip, time, 3, 1);
     // The fork's first two blocks have no more work than the chain: nothing moves.
     alice().headers(fork[..2].iter().map(raw).collect()).get()?;
-    assert_eq!(state(&chain).tip, first[1].block_hash().to_string());
+    assert_eq!(state(&chain).tip, first[1].block_hash().to_byte_array());
     // Its third gives it more: it is the chain now, and the old block 12 no longer counts.
     alice().headers(vec![raw(&fork[2])]).get()?;
     let relay = state(&chain);
     assert_eq!(
         (relay.height, relay.tip, relay.paused),
-        (14, fork[2].block_hash().to_string(), false)
+        (14, fork[2].block_hash().to_byte_array(), false)
     );
     assert_eq!(
         alice()
-            .check(fork[0].block_hash().to_string())
+            .check(fork[0].block_hash().to_byte_array())
             .get()?
             .height,
         12
     );
     assert!(
-        refused(alice().check(first[0].block_hash().to_string()).get())
+        refused(alice().check(first[0].block_hash().to_byte_array()).get())
             .contains("Proof is not on selected chain")
     );
     Ok(())
@@ -266,11 +265,12 @@ fn the_chain_with_the_most_work_is_the_one_that_counts(chain: Chain) -> Result<(
 
 use crate::ui::RelayUi;
 
-/// What the relay's client plugin asks the query service, in the plugin's
-/// own words. The plugin's tests play the node; HERE a real query service
-/// is asked that text, so a field it no longer answers fails here.
-#[path = "../../client-plugin/src/queries.rs"]
-mod plugin;
+/// The service returns the exact fields selected by a PQL request.
+#[derive(psio::PsszPack, psio::PsszUnpack)]
+struct Selection {
+    relay: Option<crate::Shown>,
+    headers: Vec<crate::ShownHeader>,
+}
 
 /// The relay's UI events of the blocks finished since last asked (the
 /// block being built is finished first): each with who it was sent to
@@ -292,35 +292,44 @@ fn ui_events(chain: &Chain) -> Vec<(Option<Vec<AccountNumber>>, RelayUi)> {
         .collect()
 }
 
-/// What the client plugin reads of the relay (its own words), as the
-/// query service answers it now: asked at the relay's own host, as the
-/// plugin asks. The relay's state, and the blocks of its chain.
-fn read_all(chain: &Chain) -> (serde_json::Value, serde_json::Value) {
-    let reply: serde_json::Value = chain
-        .graphql(APP, plugin::RELAY_QUERY)
-        .unwrap_or_else(|error| panic!("{}: {error}", plugin::RELAY_QUERY));
-    assert!(reply["errors"].is_null(), "{reply}");
-    (
-        reply["data"]["relay"].clone(),
-        reply["data"]["headers"].clone(),
-    )
+fn read_all(chain: &Chain) -> Selection {
+    use psio::graphql::{
+        prepared::{read, Answer},
+        service::request,
+        GqlSchema, Query, Variables,
+    };
+    let schema = chain.get(APP, "/pql-schema").unwrap();
+    let schema = GqlSchema::from_bytes(&schema.body).unwrap();
+    let query = Query::prepare(
+        &schema,
+        "query { relay { network height time required first paused reason } headers { height id time } }",
+        None, &Variables::new(), None,
+    ).unwrap();
+    let response = chain
+        .post(
+            APP,
+            "/pql",
+            HttpBody {
+                contentType: "application/x-pql".into(),
+                body: request(&query).unwrap().into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    match read::<Selection>(&response.body).unwrap() {
+        Answer::Data {
+            data: Some(data),
+            errors,
+        } if errors.is_empty() => data,
+        _ => panic!("missing relay data"),
+    }
 }
-fn read(chain: &Chain) -> serde_json::Value {
-    read_all(chain).0
-}
-/// The blocks the plugin reads, newest first: each one's height and hash.
-fn read_blocks(chain: &Chain) -> Vec<(u64, String)> {
+
+fn read_blocks(chain: &Chain) -> Vec<(u32, [u8; 32])> {
     read_all(chain)
-        .1
-        .as_array()
-        .expect("a list of blocks")
-        .iter()
-        .map(|h| {
-            (
-                h["height"].as_u64().unwrap(),
-                h["id"].as_str().unwrap().to_string(),
-            )
-        })
+        .headers
+        .into_iter()
+        .map(|h| (h.height, h.id))
         .collect()
 }
 
@@ -343,7 +352,7 @@ fn the_relay_says_its_state_as_it_changes_and_a_read_says_the_same(
 ) -> Result<(), Error> {
     ui_events(&chain);
     // Before it is set up: no state, and no blocks.
-    assert!(read(&chain).is_null());
+    assert!(read_all(&chain).relay.is_none());
     assert_eq!(read_blocks(&chain), []);
 
     let context = relay(&chain, 2)?;
@@ -358,13 +367,21 @@ fn the_relay_says_its_state_as_it_changes_and_a_read_says_the_same(
     };
     let block = |height: u32, header: &Header| RelayUi::Header {
         height,
-        id: psio::pssz::BoundedString::try_from_string(header.block_hash().to_string()).unwrap(),
+        id: header.block_hash().to_byte_array(),
         time: header.time,
     };
     let reads = |chain: &Chain, height: u32, time: u32, required: u32| {
         assert_eq!(
-            read(chain),
-            serde_json::json!({"network": "regtest", "height": height, "time": time, "required": required, "first": 11, "paused": false, "reason": ""})
+            read_all(chain).relay,
+            Some(crate::Shown {
+                network: "regtest".into(),
+                height,
+                time,
+                required,
+                first: 11,
+                paused: false,
+                reason: String::new(),
+            }),
         );
     };
     // Set up: block 11, the last of the context. (The blocks it was given
@@ -374,8 +391,8 @@ fn the_relay_says_its_state_as_it_changes_and_a_read_says_the_same(
     reads(&chain, 11, tip_time, 2);
     // The trusted block alone: the blocks before it were given for the
     // next block's rules, and no proof may name one.
-    let trusted = (11, context[11].block_hash().to_string());
-    assert_eq!(read_blocks(&chain), [trusted.clone()]);
+    let trusted = (11, context[11].block_hash().to_byte_array());
+    assert_eq!(read_blocks(&chain), [trusted]);
 
     chain.new_account(account!("alice"))?;
     let alice = || Wrapper::push_from(&chain, account!("alice"));
@@ -396,9 +413,9 @@ fn the_relay_says_its_state_as_it_changes_and_a_read_says_the_same(
     assert_eq!(
         read_blocks(&chain),
         [
-            (13, first[1].block_hash().to_string()),
-            (12, first[0].block_hash().to_string()),
-            trusted.clone()
+            (13, first[1].block_hash().to_byte_array()),
+            (12, first[0].block_hash().to_byte_array()),
+            trusted
         ]
     );
 
@@ -426,9 +443,9 @@ fn the_relay_says_its_state_as_it_changes_and_a_read_says_the_same(
     assert_eq!(
         read_blocks(&chain),
         [
-            (14, fork[2].block_hash().to_string()),
-            (13, fork[1].block_hash().to_string()),
-            (12, fork[0].block_hash().to_string()),
+            (14, fork[2].block_hash().to_byte_array()),
+            (13, fork[1].block_hash().to_byte_array()),
+            (12, fork[0].block_hash().to_byte_array()),
             trusted
         ]
     );
