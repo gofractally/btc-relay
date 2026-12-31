@@ -18,6 +18,14 @@ test(
         const proof = await r.prove(id)
         assert.equal(proof.network, coin)
         assert.ok(proof.path.length > 0)
+        const [tip, paid] = await r.recent()
+        assert.equal(paid.id, proof.block)
+        assert.equal(tip.prev, paid.id)
+        assert.equal(
+          paid.work.algorithm,
+          coin === 'bch' ? 'sha256d' : 'scrypt-1024-1-1',
+        )
+        await assert.rejects(r.current({ ...proof, header: '00'.repeat(80) }))
         await assert.rejects(r.current({ ...proof, network: 'btc' }))
         await assert.rejects(r.current({ ...proof, block: '0'.repeat(64) }))
         await r.call('invalidateblock', proof.block)
